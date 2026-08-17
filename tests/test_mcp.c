@@ -8530,6 +8530,94 @@ TEST(tool_list_projects_ignores_missed_shadow_issue1044) {
     PASS();
 }
 
+/* list_projects previously had to open() every project's full SQLite graph
+ * DB (mmap'd, up to multi-GB) just to answer name/root_path/node/edge
+ * counts — turning a single call into O(total indexed bytes across every
+ * project) instead of O(project count). This made the tool unusable in any
+ * latency-sensitive path (e.g. a SessionStart hook) once a handful of large
+ * repos were indexed.
+ *
+ * Proves the fix without a flaky timing assertion: chmod the .db unreadable
+ * *after* a normal index leaves its manifest sidecar behind, then confirm
+ * list_projects still returns correct metadata for both the metadata_only
+ * and full response shapes.
+ *
+ * RED on buggy code: db_internal_project_name() cannot open() the
+ * now-unreadable .db, so build_project_json_entry() treats the project as a
+ * ghost and it silently vanishes from the listing.
+ * GREEN on the fix: the manifest sidecar answers the query and the DB is
+ * never opened. */
+TEST(tool_list_projects_metadata_survives_unreadable_store_via_manifest) {
+    if (geteuid() == 0) {
+        PASS(); /* root bypasses file permissions — chmod 0 wouldn't gate anything */
+    }
+
+    char cache[256];
+    snprintf(cache, sizeof(cache), "/tmp/cbm-manifest-XXXXXX");
+    if (!cbm_mkdtemp(cache)) {
+        PASS(); /* skip if mkdtemp fails — not a manifest signal */
+    }
+
+    const char *saved = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    /* A normal write + close leaves a fresh manifest sidecar next to the db
+     * (store_refresh_manifest(), invoked from cbm_store_close()). */
+    ASSERT_TRUE(issue704_make_db(cache, "manif704.db", "manif704", "manifFunc704"));
+
+    char db_path[700];
+    snprintf(db_path, sizeof(db_path), "%s/manif704.db", cache);
+    char manifest_path[760];
+    snprintf(manifest_path, sizeof(manifest_path), "%s.manifest", db_path);
+    ASSERT_TRUE(cbm_file_exists(manifest_path));
+
+    /* Make the underlying store unopenable. Anything that still needs to
+     * open() it to answer list_projects will now fail for this project. */
+    ASSERT_EQ(chmod(db_path, 0), 0);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    /* metadata_only=true: name/root_path must come from the manifest alone. */
+    char *meta = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"list_projects\",\"arguments\":{\"metadata_only\":true}}}");
+    ASSERT_NOT_NULL(meta);
+    ASSERT_NOT_NULL(strstr(meta, "manif704")); /* RED before the fix: project vanishes */
+    free(meta);
+
+    /* Default (full) shape: node/edge counts must also come from the
+     * manifest — the one node created by issue704_make_db. */
+    char *full =
+        cbm_mcp_server_handle(srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                                   "\"params\":{\"name\":\"list_projects\",\"arguments\":{}}}");
+    ASSERT_NOT_NULL(full);
+    ASSERT_NOT_NULL(strstr(full, "manif704"));
+    ASSERT_NOT_NULL(strstr(full, "\"nodes\":1"));
+    free(full);
+
+    cbm_mcp_server_free(srv);
+
+    /* ── cleanup — restore perms before unlinking ─────────────────── */
+    ASSERT_EQ(chmod(db_path, 0644), 0);
+    if (saved_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_copy, 1);
+        free(saved_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    cbm_unlink(db_path);
+    cbm_unlink(manifest_path);
+    char side[760];
+    snprintf(side, sizeof(side), "%s-wal", db_path);
+    cbm_unlink(side);
+    snprintf(side, sizeof(side), "%s-shm", db_path);
+    cbm_unlink(side);
+    cbm_rmdir(cache);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  QUERY STORE COHERENCE + READ-ONLY  (data-integrity reproductions)
  *
@@ -10889,6 +10977,7 @@ SUITE(mcp) {
     RUN_TEST(tool_bad_project_error_valid_json_issue235);
     RUN_TEST(tool_resolve_store_by_internal_name_issue704);
     RUN_TEST(tool_list_projects_ignores_missed_shadow_issue1044);
+    RUN_TEST(tool_list_projects_metadata_survives_unreadable_store_via_manifest);
 
     /* auto_watch gate (distilled from PR #625) */
     RUN_TEST(mcp_auto_watch_default_registers_watcher_on_connect);

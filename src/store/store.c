@@ -110,6 +110,7 @@ static int bind_text(sqlite3_stmt *s, int col, const char *v) {
 struct cbm_store {
     sqlite3 *db;
     const char *db_path; /* heap-allocated, or NULL for :memory: */
+    bool read_only;       /* opened via cbm_store_open_path_query() */
     char errbuf[CBM_SZ_512];
 
     /* Prepared statements (lazily initialized, cached for lifetime) */
@@ -897,6 +898,7 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path) {
     }
 
     s->db_path = heap_strdup(db_path);
+    s->read_only = true;
 
     /* Security: block ATTACH/DETACH to prevent file creation via SQL injection. */
     sqlite3_set_authorizer(s->db, store_authorizer, NULL);
@@ -1129,9 +1131,18 @@ void cbm_store_close(cbm_store_t *s) {
         return;
     }
 
+    /* Refresh the list_projects manifest sidecar while the connection (and
+     * whatever project row this close just committed) is still open — see
+     * store_refresh_manifest(). No-op for read-only / :memory: stores. */
+    store_refresh_manifest(s);
+
     /* Checkpoint WAL before close to prevent orphan WAL accumulation.
-     * Best-effort — silently skips if concurrent reader holds a lock. */
-    if (s->db && s->db_path) {
+     * Best-effort — silently skips if concurrent reader holds a lock.
+     * Read-only connections can never hold the write lock a checkpoint
+     * needs, so skip the doomed attempt — it was pure overhead on every
+     * short-lived query-mode open (e.g. list_projects fan-out over N
+     * projects). */
+    if (s->db && s->db_path && !s->read_only) {
         (void)sqlite3_wal_checkpoint_v2(s->db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
     }
 
@@ -1727,6 +1738,181 @@ int cbm_store_list_projects(cbm_store_t *s, cbm_project_t **out, int *count) {
     *out = arr;
     *count = n;
     return CBM_STORE_OK;
+}
+
+/* ── Project manifest sidecar ────────────────────────────────────── */
+
+#define STORE_MANIFEST_SUFFIX ".manifest"
+#define STORE_MANIFEST_VERSION 1
+
+static bool manifest_path_for(const char *db_path, char *out, size_t out_sz) {
+    return (size_t)snprintf(out, out_sz, "%s%s", db_path, STORE_MANIFEST_SUFFIX) < out_sz;
+}
+
+/* Every manifest value round-trips through a single text line. Reject inputs
+ * that would break that (a project root_path/name can never legitimately
+ * contain a raw newline) rather than write a sidecar read_manifest would have
+ * to guess its way through. */
+static bool manifest_value_safe(const char *v) {
+    return v && strchr(v, '\n') == NULL && strchr(v, '\r') == NULL;
+}
+
+bool cbm_store_write_manifest(const char *db_path, const char *project_name,
+                              const char *root_path, int nodes, int edges) {
+    if (!db_path || !manifest_value_safe(project_name) || !manifest_value_safe(root_path)) {
+        return false;
+    }
+    char manifest_path[CBM_SZ_1K];
+    if (!manifest_path_for(db_path, manifest_path, sizeof(manifest_path))) {
+        return false;
+    }
+    char tmp_path[CBM_SZ_1K];
+    if ((size_t)snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", manifest_path) >=
+        sizeof(tmp_path)) {
+        return false;
+    }
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        return false;
+    }
+    int written = fprintf(f, "v=%d\nname=%s\nroot_path=%s\nnodes=%d\nedges=%d\n",
+                          STORE_MANIFEST_VERSION, project_name, root_path, nodes, edges);
+    bool ok = written > 0 && fclose(f) == 0;
+    if (!ok) {
+        cbm_unlink(tmp_path);
+        return false;
+    }
+    /* Rename-replace is atomic on every supported platform (see
+     * cbm_rename_replace) — a concurrent reader never observes a
+     * partially-written manifest. */
+    if (cbm_rename_replace(tmp_path, manifest_path) != 0) {
+        cbm_unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+bool cbm_store_read_manifest_fresh(const char *db_path, char *name_out, size_t name_sz,
+                                   char *root_path_out, size_t root_path_sz, int *nodes_out,
+                                   int *edges_out) {
+    if (!db_path || !name_out || !root_path_out || !nodes_out || !edges_out) {
+        return false;
+    }
+    char manifest_path[CBM_SZ_1K];
+    if (!manifest_path_for(db_path, manifest_path, sizeof(manifest_path))) {
+        return false;
+    }
+
+    cbm_path_info_t manifest_info = {0};
+    cbm_path_info_t db_info = {0};
+    if (cbm_path_info_utf8(manifest_path, &manifest_info) != 0 || !manifest_info.is_regular) {
+        return false; /* no manifest yet — caller must open the store */
+    }
+    if (cbm_path_info_utf8(db_path, &db_info) != 0 || !db_info.is_regular) {
+        return false; /* db vanished under us — let the normal path report it */
+    }
+    /* Staleness gate: a .db touched at or after its manifest — any write path
+     * that bypassed cbm_store_close(), a restored backup, or external
+     * mutation — must never be served from the sidecar. Equal-mtime counts as
+     * stale too: filesystem mtime resolution on some platforms/volumes is
+     * coarse enough that a manifest written in the same tick as a later db
+     * write would otherwise look newer than it is. */
+    if (db_info.mtime_ns >= manifest_info.mtime_ns) {
+        return false;
+    }
+
+    FILE *f = fopen(manifest_path, "rb");
+    if (!f) {
+        return false;
+    }
+
+    char line[CBM_SZ_1K];
+    int version = 0;
+    char name[CBM_SZ_1K] = "";
+    char root_path[CBM_SZ_1K] = "";
+    int nodes = -1;
+    int edges = -1;
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (strncmp(line, "v=", CBM_SZ_2) == 0) {
+            version = atoi(line + CBM_SZ_2);
+        } else if (strncmp(line, "name=", SLEN("name=")) == 0) {
+            snprintf(name, sizeof(name), "%s", line + SLEN("name="));
+        } else if (strncmp(line, "root_path=", SLEN("root_path=")) == 0) {
+            snprintf(root_path, sizeof(root_path), "%s", line + SLEN("root_path="));
+        } else if (strncmp(line, "nodes=", SLEN("nodes=")) == 0) {
+            nodes = atoi(line + SLEN("nodes="));
+        } else if (strncmp(line, "edges=", SLEN("edges=")) == 0) {
+            edges = atoi(line + SLEN("edges="));
+        }
+    }
+    fclose(f);
+
+    if (version != STORE_MANIFEST_VERSION || name[0] == '\0' || nodes < 0 || edges < 0) {
+        return false; /* malformed/foreign-version sidecar — fall back rather than guess */
+    }
+
+    snprintf(name_out, name_sz, "%s", name);
+    snprintf(root_path_out, root_path_sz, "%s", root_path);
+    *nodes_out = nodes;
+    *edges_out = edges;
+    return true;
+}
+
+void cbm_store_delete_manifest(const char *db_path) {
+    if (!db_path) {
+        return;
+    }
+    char manifest_path[CBM_SZ_1K];
+    if (manifest_path_for(db_path, manifest_path, sizeof(manifest_path))) {
+        cbm_unlink(manifest_path);
+    }
+}
+
+/* Recompute and persist the manifest sidecar for the store's primary project,
+ * called from cbm_store_close() for every read-write, file-backed store.
+ * Piggybacks on the connection that's already open and about to close — no
+ * extra store open. Ambiguous DBs (zero or multiple non-shadow project rows)
+ * refuse to guess and delete any stale sidecar instead, so list_projects
+ * falls back to opening the store directly for that one project, exactly
+ * like db_internal_project_name does today. */
+static void store_refresh_manifest(cbm_store_t *s) {
+    if (!s || !s->db || !s->db_path || s->read_only) {
+        return;
+    }
+
+    sqlite3_stmt *proj_stmt = NULL;
+    static const char *proj_sql =
+        "SELECT name, root_path FROM projects WHERE name NOT LIKE '%::%' ORDER BY name LIMIT 2;";
+    if (sqlite3_prepare_v2(s->db, proj_sql, CBM_NOT_FOUND, &proj_stmt, NULL) != SQLITE_OK) {
+        return;
+    }
+    char name[CBM_SZ_1K] = "";
+    char root_path[CBM_SZ_1K] = "";
+    int rows = 0;
+    while (rows < 2 && sqlite3_step(proj_stmt) == SQLITE_ROW) {
+        if (rows == 0) {
+            const char *n = (const char *)sqlite3_column_text(proj_stmt, 0);
+            const char *rp = (const char *)sqlite3_column_text(proj_stmt, SKIP_ONE);
+            snprintf(name, sizeof(name), "%s", n ? n : "");
+            snprintf(root_path, sizeof(root_path), "%s", rp ? rp : "");
+        }
+        rows++;
+    }
+    sqlite3_finalize(proj_stmt);
+
+    if (rows != 1 || name[0] == '\0') {
+        cbm_store_delete_manifest(s->db_path);
+        return;
+    }
+
+    int nodes = cbm_store_count_nodes(s, name);
+    int edges = cbm_store_count_edges(s, name);
+    (void)cbm_store_write_manifest(s->db_path, name, root_path, nodes, edges);
 }
 
 int cbm_store_delete_project(cbm_store_t *s, const char *name) {

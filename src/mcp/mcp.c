@@ -2512,26 +2512,39 @@ static void build_project_json_entry(yyjson_mut_doc *doc, yyjson_mut_val *arr, c
      * nodes/edges and be unresolvable. Skip ghost/empty/corrupt dbs entirely so
      * they don't appear as resolvable projects. */
     char project_name[CBM_SZ_1K];
-    cbm_store_t *pstore = NULL;
-    if (!db_internal_project_name(full_path, project_name, sizeof(project_name), &pstore)) {
-        return; /* ghost / unreadable — not a resolvable project */
-    }
-
+    char root_path_buf[CBM_SZ_1K] = "";
     int nodes = 0;
     int edges = 0;
-    if (!metadata_only) {
-        nodes = cbm_store_count_nodes(pstore, project_name);
-        edges = cbm_store_count_edges(pstore, project_name);
-    }
-    char root_path_buf[CBM_SZ_1K] = "";
-    cbm_project_t proj = {0};
-    if (cbm_store_get_project(pstore, project_name, &proj) == CBM_STORE_OK) {
-        if (proj.root_path) {
-            snprintf(root_path_buf, sizeof(root_path_buf), "%s", proj.root_path);
+
+    /* Fast path: the manifest sidecar (kept fresh by cbm_store_close(), see
+     * store.h) answers name/root_path/node/edge counts without opening this
+     * project's full graph DB — the thing that made list_projects scale with
+     * total indexed bytes across every project instead of project count.
+     * Falls back to the authoritative slow path below whenever the sidecar
+     * is missing, stale (db written after the manifest), or ambiguous. */
+    bool have_manifest = cbm_store_read_manifest_fresh(
+        full_path, project_name, sizeof(project_name), root_path_buf, sizeof(root_path_buf),
+        &nodes, &edges);
+
+    if (!have_manifest) {
+        cbm_store_t *pstore = NULL;
+        if (!db_internal_project_name(full_path, project_name, sizeof(project_name), &pstore)) {
+            return; /* ghost / unreadable — not a resolvable project */
         }
-        cbm_project_free_fields(&proj);
+
+        if (!metadata_only) {
+            nodes = cbm_store_count_nodes(pstore, project_name);
+            edges = cbm_store_count_edges(pstore, project_name);
+        }
+        cbm_project_t proj = {0};
+        if (cbm_store_get_project(pstore, project_name, &proj) == CBM_STORE_OK) {
+            if (proj.root_path) {
+                snprintf(root_path_buf, sizeof(root_path_buf), "%s", proj.root_path);
+            }
+            cbm_project_free_fields(&proj);
+        }
+        cbm_store_close(pstore);
     }
-    cbm_store_close(pstore);
 
     yyjson_mut_val *p = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, p, "name", project_name);
@@ -4558,6 +4571,7 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
         int rc = cbm_unlink(path);
         (void)cbm_unlink(wal);
         (void)cbm_unlink(shm);
+        cbm_store_delete_manifest(path); /* list_projects sidecar — see store.h */
         if (rc == 0) {
             status = "deleted";
         } else {

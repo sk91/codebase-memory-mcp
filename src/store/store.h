@@ -385,6 +385,29 @@ int cbm_store_get_project(cbm_store_t *s, const char *name, cbm_project_t *out);
 int cbm_store_list_projects(cbm_store_t *s, cbm_project_t **out, int *count);
 int cbm_store_delete_project(cbm_store_t *s, const char *name);
 
+/* ── Project manifest sidecar ──────────────────────────────────────
+ *
+ * list_projects historically had to open every project's full SQLite graph
+ * DB (up to multi-GB, mmap'd) just to read its name/root_path/node/edge
+ * counts, making it O(total index size) instead of O(project count) — see
+ * #list_projects perf. The manifest is a small text sidecar written next to
+ * <db_path> (as "<db_path>.manifest") whenever a read-write store with a
+ * resolved primary project is closed, letting callers answer metadata
+ * queries without opening the DB at all.
+ *
+ * Staleness: cbm_store_read_manifest_fresh() only returns a hit when the
+ * manifest's mtime is >= the DB file's mtime, so any write path that bypasses
+ * cbm_store_close() (or external mutation of the .db) is detected and the
+ * caller must fall back to opening the store directly — never served as a
+ * silent stale hit. */
+
+bool cbm_store_write_manifest(const char *db_path, const char *project_name,
+                              const char *root_path, int nodes, int edges);
+bool cbm_store_read_manifest_fresh(const char *db_path, char *name_out, size_t name_sz,
+                                   char *root_path_out, size_t root_path_sz, int *nodes_out,
+                                   int *edges_out);
+void cbm_store_delete_manifest(const char *db_path);
+
 /* ── Node CRUD ──────────────────────────────────────────────────── */
 
 /* Upsert a single node. Returns node ID (>0) or CBM_STORE_ERR. */
